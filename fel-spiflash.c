@@ -280,6 +280,69 @@ static void prepare_spi_batch_data_transfer(feldev_handle *dev, uint32_t buf)
 	}
 }
 
+#define SPI_FLASH_MAX_3BYTE_ADDR     (16 * 1024 * 1024)
+#define CMD_READ_DATA                0x03
+#define CMD_READ_JEDEC_ID            0x9F
+#define CMD_WRITE_ENABLE             0x06
+#define CMD_ENTER_4BYTE_ADDR_MODE    0xB7
+#define CMD_EXIT_4BYTE_ADDR_MODE     0xE9
+
+static size_t spi_flash_capacity_from_jedec_id(uint32_t jedec_id)
+{
+	uint8_t size_code = jedec_id & 0xFF;
+	uint64_t capacity;
+
+	if (size_code == 0 || size_code == 0xFF || size_code >= 63)
+		return 0;
+
+	capacity = 1ULL << size_code;
+	if (capacity > SIZE_MAX)
+		return 0;
+
+	return capacity;
+}
+
+static uint32_t spi_flash_read_jedec_id(feldev_handle *dev)
+{
+	soc_info_t *soc_info = dev->soc_info;
+	unsigned char buf[] = { 0, 4, CMD_READ_JEDEC_ID, 0, 0, 0, 0, 0 };
+
+	prepare_spi_batch_data_transfer(dev, soc_info->spl_addr);
+	aw_fel_write(dev, buf, soc_info->spl_addr, sizeof(buf));
+	aw_fel_remotefunc_execute(dev, NULL);
+	aw_fel_read(dev, soc_info->spl_addr, buf, sizeof(buf));
+
+	return ((uint32_t)buf[3] << 16) | ((uint32_t)buf[4] << 8) | buf[5];
+}
+
+static void spi_flash_send_simple_cmd(feldev_handle *dev, uint8_t cmd)
+{
+	soc_info_t *soc_info = dev->soc_info;
+	uint8_t cmdbuf[] = { 0, 1, cmd, 0, 0 };
+
+	prepare_spi_batch_data_transfer(dev, soc_info->spl_addr);
+	aw_fel_write(dev, cmdbuf, soc_info->spl_addr, sizeof(cmdbuf));
+	aw_fel_remotefunc_execute(dev, NULL);
+}
+
+static unsigned int spi_flash_addr_len(feldev_handle *dev)
+{
+	size_t capacity = spi_flash_capacity_from_jedec_id(
+						spi_flash_read_jedec_id(dev));
+
+	return capacity > SPI_FLASH_MAX_3BYTE_ADDR ? 4 : 3;
+}
+
+static void spi_flash_append_addr(uint8_t *cmdbuf, size_t *idx,
+				  uint32_t offset, unsigned int addr_len)
+{
+	if (addr_len == 4)
+		cmdbuf[(*idx)++] = offset >> 24;
+	cmdbuf[(*idx)++] = offset >> 16;
+	cmdbuf[(*idx)++] = offset >> 8;
+	cmdbuf[(*idx)++] = offset;
+}
+
 /*
  * Read data from the SPI flash. Use the first 4KiB of SRAM as the data buffer.
  */
@@ -291,6 +354,11 @@ void aw_fel_spiflash_read(feldev_handle *dev,
 	void *backup = backup_sram(dev);
 	uint8_t *buf8 = (uint8_t *)buf;
 	size_t max_chunk_size = soc_info->scratch_addr - soc_info->spl_addr;
+	unsigned int addr_len;
+	size_t cmd_size;
+	size_t read_data_offset;
+	bool four_byte_mode = false;
+
 	if (max_chunk_size > 0x1000)
 		max_chunk_size = 0x1000;
 	uint8_t *cmdbuf = malloc(max_chunk_size);
@@ -298,34 +366,45 @@ void aw_fel_spiflash_read(feldev_handle *dev,
 	aw_fel_write(dev, cmdbuf, soc_info->spl_addr, max_chunk_size);
 
 	spi0_init(dev);
+	addr_len = spi_flash_addr_len(dev);
+	if (addr_len == 4) {
+		spi_flash_send_simple_cmd(dev, CMD_ENTER_4BYTE_ADDR_MODE);
+		four_byte_mode = true;
+	}
 	prepare_spi_batch_data_transfer(dev, soc_info->spl_addr);
+	cmd_size = 1 + addr_len; /* opcode + address bytes */
+	read_data_offset = 2 + cmd_size;
 
 	progress_start(progress, len);
 	while (len > 0) {
 		size_t chunk_size = len;
-		if (chunk_size > max_chunk_size - 8)
-			chunk_size = max_chunk_size - 8;
+		size_t chunk_with_tail = read_data_offset + 2; /* plus end marker */
+		if (chunk_size > max_chunk_size - chunk_with_tail)
+			chunk_size = max_chunk_size - chunk_with_tail;
 
 		memset(cmdbuf, 0, max_chunk_size);
-		cmdbuf[0] = (chunk_size + 4) >> 8;
-		cmdbuf[1] = (chunk_size + 4);
-		cmdbuf[2] = 3;
-		cmdbuf[3] = offset >> 16;
-		cmdbuf[4] = offset >> 8;
-		cmdbuf[5] = offset;
+		cmdbuf[0] = (chunk_size + cmd_size) >> 8;
+		cmdbuf[1] = (chunk_size + cmd_size);
+		cmdbuf[2] = CMD_READ_DATA;
+		size_t cmd_idx = 3;
+		spi_flash_append_addr(cmdbuf, &cmd_idx, offset, addr_len);
 
-		if (chunk_size == max_chunk_size - 8)
-			aw_fel_write(dev, cmdbuf, soc_info->spl_addr, 6);
+		if (chunk_size == max_chunk_size - chunk_with_tail)
+			aw_fel_write(dev, cmdbuf, soc_info->spl_addr, read_data_offset);
 		else
-			aw_fel_write(dev, cmdbuf, soc_info->spl_addr, chunk_size + 8);
+			aw_fel_write(dev, cmdbuf, soc_info->spl_addr,
+				     chunk_size + chunk_with_tail);
 		aw_fel_remotefunc_execute(dev, NULL);
-		aw_fel_read(dev, soc_info->spl_addr + 6, buf8, chunk_size);
+		aw_fel_read(dev, soc_info->spl_addr + read_data_offset, buf8, chunk_size);
 
 		len -= chunk_size;
 		offset += chunk_size;
 		buf8 += chunk_size;
 		progress_update(chunk_size);
 	}
+
+	if (four_byte_mode)
+		spi_flash_send_simple_cmd(dev, CMD_EXIT_4BYTE_ADDR_MODE);
 
 	free(cmdbuf);
 	restore_sram(dev, backup);
@@ -335,12 +414,11 @@ void aw_fel_spiflash_read(feldev_handle *dev,
  * Write data to the SPI flash. Use the first 4KiB of SRAM as the data buffer.
  */
 
-#define CMD_WRITE_ENABLE 0x06
-
 void aw_fel_spiflash_write_helper(feldev_handle *dev,
 				  uint32_t offset, void *buf, size_t len,
 				  size_t erase_size, uint8_t erase_cmd,
-				  size_t program_size, uint8_t program_cmd)
+				  size_t program_size, uint8_t program_cmd,
+				  unsigned int addr_len)
 {
 	soc_info_t *soc_info = dev->soc_info;
 	uint8_t *buf8 = (uint8_t *)buf;
@@ -363,11 +441,10 @@ void aw_fel_spiflash_write_helper(feldev_handle *dev,
 				cmdbuf[cmd_idx++] = CMD_WRITE_ENABLE;
 				/* Emit erase command */
 				cmdbuf[cmd_idx++] = 0;
-				cmdbuf[cmd_idx++] = 4;
+				cmdbuf[cmd_idx++] = 1 + addr_len;
 				cmdbuf[cmd_idx++] = erase_cmd;
-				cmdbuf[cmd_idx++] = offset >> 16;
-				cmdbuf[cmd_idx++] = offset >> 8;
-				cmdbuf[cmd_idx++] = offset;
+				spi_flash_append_addr(cmdbuf, &cmd_idx, offset,
+						      addr_len);
 				/* Emit wait for completion */
 				cmdbuf[cmd_idx++] = 0xFF;
 				cmdbuf[cmd_idx++] = 0xFF;
@@ -380,12 +457,11 @@ void aw_fel_spiflash_write_helper(feldev_handle *dev,
 			size_t write_count = program_size;
 			if (write_count > len)
 				write_count = len;
-			cmdbuf[cmd_idx++] = (4 + write_count) >> 8;
-			cmdbuf[cmd_idx++] = 4 + write_count;
+			cmdbuf[cmd_idx++] = (1 + addr_len + write_count) >> 8;
+			cmdbuf[cmd_idx++] = 1 + addr_len + write_count;
 			cmdbuf[cmd_idx++] = program_cmd;
-			cmdbuf[cmd_idx++] = offset >> 16;
-			cmdbuf[cmd_idx++] = offset >> 8;
-			cmdbuf[cmd_idx++] = offset;
+			spi_flash_append_addr(cmdbuf, &cmd_idx, offset,
+					      addr_len);
 			memcpy(cmdbuf + cmd_idx, buf8, write_count);
 			cmd_idx += write_count;
 			buf8    += write_count;
@@ -414,6 +490,8 @@ void aw_fel_spiflash_write(feldev_handle *dev,
 {
 	void *backup = backup_sram(dev);
 	uint8_t *buf8 = (uint8_t *)buf;
+	unsigned int addr_len;
+	bool four_byte_mode = false;
 
 	spi_flash_info_t *flash_info = &default_spi_flash_info; /* FIXME */
 
@@ -424,6 +502,11 @@ void aw_fel_spiflash_write(feldev_handle *dev,
 	}
 
 	spi0_init(dev);
+	addr_len = spi_flash_addr_len(dev);
+	if (addr_len == 4) {
+		spi_flash_send_simple_cmd(dev, CMD_ENTER_4BYTE_ADDR_MODE);
+		four_byte_mode = true;
+	}
 
 	progress_start(progress, len);
 	while (len > 0) {
@@ -437,7 +520,8 @@ void aw_fel_spiflash_write(feldev_handle *dev,
 			aw_fel_spiflash_write_helper(dev, offset, buf8,
 				write_count,
 				flash_info->small_erase_size, flash_info->small_erase_cmd,
-				flash_info->program_size, flash_info->program_cmd);
+				flash_info->program_size, flash_info->program_cmd,
+				addr_len);
 		} else {
 			write_count = flash_info->large_erase_size;
 			if (write_count > len)
@@ -445,7 +529,8 @@ void aw_fel_spiflash_write(feldev_handle *dev,
 			aw_fel_spiflash_write_helper(dev, offset, buf8,
 				write_count,
 				flash_info->large_erase_size, flash_info->large_erase_cmd,
-				flash_info->program_size, flash_info->program_cmd);
+				flash_info->program_size, flash_info->program_cmd,
+				addr_len);
 		}
 
 		len    -= write_count;
@@ -453,6 +538,9 @@ void aw_fel_spiflash_write(feldev_handle *dev,
 		buf8   += write_count;
 		progress_update(write_count);
 	}
+
+	if (four_byte_mode)
+		spi_flash_send_simple_cmd(dev, CMD_EXIT_4BYTE_ADDR_MODE);
 
 	restore_sram(dev, backup);
 }
@@ -462,26 +550,28 @@ void aw_fel_spiflash_write(feldev_handle *dev,
  */
 void aw_fel_spiflash_info(feldev_handle *dev)
 {
-	soc_info_t *soc_info = dev->soc_info;
 	const char *manufacturer;
-	unsigned char buf[] = { 0, 4, 0x9F, 0, 0, 0, 0x0, 0x0 };
+	uint32_t jedec_id;
+	uint8_t manufacturer_id;
+	uint8_t model_id;
+	size_t capacity_bytes;
 	void *backup = backup_sram(dev);
 
 	spi0_init(dev);
-	aw_fel_write(dev, buf, soc_info->spl_addr, sizeof(buf));
-	prepare_spi_batch_data_transfer(dev, soc_info->spl_addr);
-	aw_fel_remotefunc_execute(dev, NULL);
-	aw_fel_read(dev, soc_info->spl_addr, buf, sizeof(buf));
+	jedec_id = spi_flash_read_jedec_id(dev);
 
 	restore_sram(dev, backup);
+	manufacturer_id = jedec_id >> 16;
+	model_id = jedec_id >> 8;
+	capacity_bytes = spi_flash_capacity_from_jedec_id(jedec_id);
 
 	/* Assume that the MISO pin is either pulled up or down */
-	if (buf[5] == 0x00 || buf[5] == 0xFF) {
+	if (capacity_bytes == 0) {
 		printf("No SPI flash detected.\n");
 		return;
 	}
 
-	switch (buf[3]) {
+	switch (manufacturer_id) {
 	case 0xEF:
 		manufacturer = "Winbond";
 		break;
@@ -493,8 +583,8 @@ void aw_fel_spiflash_info(feldev_handle *dev)
 		break;
 	}
 
-	printf("Manufacturer: %s (%02Xh), model: %02Xh, size: %d bytes.\n",
-	       manufacturer, buf[3], buf[4], (1 << buf[5]));
+	printf("Manufacturer: %s (%02Xh), model: %02Xh, size: %zu bytes.\n",
+	       manufacturer, manufacturer_id, model_id, capacity_bytes);
 }
 
 /*
