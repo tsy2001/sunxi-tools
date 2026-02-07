@@ -11,6 +11,10 @@ or use the command `git shortlog -se --no-merges`.
 
 Command line utilities to work with devices based on [Allwinner SoC]s:
 sun4i, sun5i, ... - that's why the 'x' in the package name.
+### 26.02.07 更新
+全志F1C100S F1C200S  
+添加25Q256 32MB Flash支持
+
 
 ### sunxi-fexc
 `.fex` file (de)compiler
